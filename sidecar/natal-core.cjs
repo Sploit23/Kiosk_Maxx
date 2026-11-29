@@ -911,23 +911,48 @@ async function copiarFotoParaSessao(id, subPath, file, destino) {
 
 // Copia só o que ainda não está na sessão. O mapa reg.fotos (origem -> nome
 // final) é persistido para uma nova varredura/restart nunca duplicar foto.
+//
+// Cache em memória (nunca persistido, some com restart) das fotos já
+// confirmadas no disco nesta execução. O watcher chama esta função a cada
+// ~900ms enquanto a sessão está RECEBENDO; sem o cache, cada tick reconferia
+// no disco TODAS as fotos já importadas até então (2 fs.existsSync por foto),
+// um custo que crescia com o tamanho do lote e travava a importação de levas
+// grandes. Uma vez confirmada, a foto não é reconferida de novo nesta mesma
+// execução — se o arquivo for apagado por fora depois disso, só é detectado
+// no próximo restart (mesma rede de segurança, só que por boot em vez de a
+// cada 900ms).
+const verificadosPorSessao = new Map();
 async function importarFotosNaSessao(id, subPath, files, reg) {
   if (!reg.fotos || typeof reg.fotos !== 'object') reg.fotos = {};
   const dir = sessaoDir(id);
-  const usados = new Set();
-  try {
-    for (const nome of safeReadDir(path.join(dir, 'previews'))) usados.add(nome.toLowerCase());
-  } catch {}
-  for (const destino of Object.values(reg.fotos)) usados.add(String(destino).toLowerCase());
+  let verificados = verificadosPorSessao.get(id);
+  if (!verificados) { verificados = new Set(); verificadosPorSessao.set(id, verificados); }
+  let usados = null;
+  const garantirUsados = () => {
+    if (usados) return usados;
+    usados = new Set();
+    try {
+      for (const nome of safeReadDir(path.join(dir, 'previews'))) usados.add(nome.toLowerCase());
+    } catch {}
+    for (const destino of Object.values(reg.fotos)) usados.add(String(destino).toLowerCase());
+    return usados;
+  };
   const added = [];
   for (const file of files) {
     let destino = reg.fotos[file];
-    if (destino && fs.existsSync(path.join(dir, 'previews', destino)) && fs.existsSync(path.join(dir, 'originais', destino))) continue;
-    if (!destino) destino = nomeDestinoFoto(file, usados);
+    if (destino) {
+      if (verificados.has(destino)) continue;
+      if (fs.existsSync(path.join(dir, 'previews', destino)) && fs.existsSync(path.join(dir, 'originais', destino))) {
+        verificados.add(destino);
+        continue;
+      }
+    }
+    if (!destino) destino = nomeDestinoFoto(file, garantirUsados());
     try {
       await copiarFotoParaSessao(id, subPath, file, destino);
       reg.fotos[file] = destino;
-      usados.add(destino.toLowerCase());
+      verificados.add(destino);
+      garantirUsados().add(destino.toLowerCase());
       added.push(destino);
     } catch (e) {
       console.error(`[natal-core] Falha ao importar ${file} (${id}): ${e.message}`);
@@ -1980,6 +2005,15 @@ async function descartarDslr() {
   return { success: true, descartadas, folder: pasta, destino };
 }
 
+// Sessão ainda pode ganhar/perder fotos (CRIADA/FOTOGRAFANDO/RECEBENDO):
+// nunca marcamos ela como "já migrada" pra não perder o próximo boot que
+// precisaria reconferir. Qualquer estado depois disso (PRONTA em diante,
+// inclusive VENDIDA/FINALIZADA/CANCELADA) é considerado fechado.
+const ESTADOS_AINDA_MUDANDO = new Set([ESTADOS.CRIADA, ESTADOS.FOTOGRAFANDO, ESTADOS.RECEBENDO]);
+function sessaoFechada(meta) {
+  return !!(meta && meta.estado && !ESTADOS_AINDA_MUDANDO.has(meta.estado));
+}
+
 // Migração idempotente dos previews antigos (que eram cópia do original).
 // Reduz só os arquivos ainda pesados, usando o ORIGINAL como fonte (melhor
 // qualidade) e preservando `originais/` intactos. Roda em background após o
@@ -1991,12 +2025,21 @@ async function migrarPreviewsPesados() {
   let reduzidos = 0;
   let falhas = 0;
   const pendentes = [];
+  const falhouSid = new Set();
+  // Sessões já migradas (meta.previewsReduzidos) nem têm a pasta de previews
+  // reaberta: sem isso, todo boot reabria e fazia stat em cada foto de TODAS
+  // as sessões já vendidas desde que a loja existe, cada vez mais pesado.
+  const metaPorSid = new Map();
+  const sidsComTarefa = new Set();
   try {
     // 1) Coleta só o que está pesado (stat é barato) e 2) reduz com um pool
     // pequeno; o semáforo de previews limita os PowerShell simultâneos (fotos
     // grandes rodam sozinhas) para não estourar a memória do PC da loja.
     const tarefas = [];
     for (const sid of safeReadDir(SESSOES_DIR)) {
+      const meta = readJson(sessaoMetaPath(sid), null);
+      if (meta && meta.previewsReduzidos) continue;
+      metaPorSid.set(sid, meta);
       const pdir = path.join(SESSOES_DIR, sid, 'previews');
       let arquivos = [];
       try { arquivos = fs.readdirSync(pdir); } catch { continue; }
@@ -2006,6 +2049,7 @@ async function migrarPreviewsPesados() {
         let st;
         try { st = fs.statSync(prevPath); } catch { continue; }
         if (!st.isFile() || st.size <= PREVIEW_SKIP_BYTES) continue;
+        sidsComTarefa.add(sid);
         const origPath = path.join(SESSOES_DIR, sid, 'originais', f);
         tarefas.push({
           sid,
@@ -2016,6 +2060,14 @@ async function migrarPreviewsPesados() {
           ext: path.extname(f).toLowerCase() === '.png' ? '.png' : '.jpg',
         });
       }
+    }
+    // Sessão sem nenhuma foto pesada: já está ok, marca pra nunca mais reabrir.
+    // Só em sessões fechadas (sessaoFechada) — uma ainda recebendo fotos
+    // pode ganhar mais antes do próximo boot, então sempre reconferimos essas.
+    for (const [sid, meta] of metaPorSid) {
+      if (!meta || sidsComTarefa.has(sid) || !sessaoFechada(meta)) continue;
+      meta.previewsReduzidos = true;
+      try { writeJson(sessaoMetaPath(sid), meta); } catch {}
     }
     if (!tarefas.length) return;
     console.log(`[natal-core] previews leves: ${tarefas.length} arquivo(s) a reduzir`);
@@ -2040,6 +2092,7 @@ async function migrarPreviewsPesados() {
           }
         } catch (e) {
           falhas += 1;
+          falhouSid.add(t.sid);
           console.error(`[natal-core] migrar preview ${t.sid}/${t.f}: ${e.message}`);
         }
       }
@@ -2059,13 +2112,23 @@ async function migrarPreviewsPesados() {
             console.log(`[natal-core] previews leves: recuperado ${t.sid}/${t.f} (${t.antes} -> ${depois})`);
           } else {
             falhas += 1;
+            falhouSid.add(t.sid);
             console.error(`[natal-core] previews leves: ${t.sid}/${t.f} continua pesado (${depois} bytes)`);
           }
         } catch (e) {
           falhas += 1;
+          falhouSid.add(t.sid);
           console.error(`[natal-core] retry preview ${t.sid}/${t.f}: ${e.message}`);
         }
       }
+    }
+    // Sessão cujas fotos todas reduziram com sucesso: não reabre mais no boot.
+    for (const sid of sidsComTarefa) {
+      if (falhouSid.has(sid)) continue;
+      const meta = metaPorSid.get(sid);
+      if (!meta || !sessaoFechada(meta)) continue;
+      meta.previewsReduzidos = true;
+      try { writeJson(sessaoMetaPath(sid), meta); } catch {}
     }
     console.log(`[natal-core] previews leves: ${reduzidos} reduzido(s), ${falhas} falha(s)`);
   } catch (e) {
@@ -2082,9 +2145,15 @@ async function migrarThumbs() {
   migracaoThumbsIniciada = true;
   let criados = 0;
   let falhas = 0;
+  const falhouSid = new Set();
+  const metaPorSid = new Map();
+  const sidsComTarefa = new Set();
   try {
     const tarefas = [];
     for (const sid of safeReadDir(SESSOES_DIR)) {
+      const meta = readJson(sessaoMetaPath(sid), null);
+      if (meta && meta.thumbsGerados) continue;
+      metaPorSid.set(sid, meta);
       const pdir = path.join(SESSOES_DIR, sid, 'previews');
       let arquivos = [];
       try { arquivos = fs.readdirSync(pdir); } catch { continue; }
@@ -2100,6 +2169,7 @@ async function migrarThumbs() {
           const stThumb = fs.statSync(thumbPath);
           if (stThumb.isFile() && stThumb.size > 0 && stThumb.mtimeMs >= stPrev.mtimeMs) continue;
         } catch {}
+        sidsComTarefa.add(sid);
         tarefas.push({
           sid,
           f,
@@ -2108,6 +2178,12 @@ async function migrarThumbs() {
           ext: path.extname(f).toLowerCase() === '.png' ? '.png' : '.jpg',
         });
       }
+    }
+    // Sessão fechada sem nenhuma miniatura pendente: não reabre mais no boot.
+    for (const [sid, meta] of metaPorSid) {
+      if (!meta || sidsComTarefa.has(sid) || !sessaoFechada(meta)) continue;
+      meta.thumbsGerados = true;
+      try { writeJson(sessaoMetaPath(sid), meta); } catch {}
     }
     if (!tarefas.length) return;
     console.log(`[natal-core] miniaturas: ${tarefas.length} arquivo(s) a gerar`);
@@ -2124,12 +2200,21 @@ async function migrarThumbs() {
           if (criados % 50 === 0) console.log(`[natal-core] miniaturas: ${criados}/${tarefas.length}...`);
         } else {
           falhas += 1;
+          falhouSid.add(t.sid);
           console.error(`[natal-core] miniaturas: ${t.sid}/${t.f} nao gerou`);
         }
       }
     };
     const limite = Math.max(1, Math.min(2, os.cpus().length || 1));
     await Promise.all(Array.from({ length: Math.min(limite, tarefas.length) }, trabalhar));
+    // Sessão fechada cujas miniaturas todas geraram com sucesso: não reabre mais.
+    for (const sid of sidsComTarefa) {
+      if (falhouSid.has(sid)) continue;
+      const meta = metaPorSid.get(sid);
+      if (!meta || !sessaoFechada(meta)) continue;
+      meta.thumbsGerados = true;
+      try { writeJson(sessaoMetaPath(sid), meta); } catch {}
+    }
     console.log(`[natal-core] miniaturas: ${criados} criada(s), ${falhas} falha(s)`);
   } catch (e) {
     console.error(`[natal-core] migrar miniaturas: ${e.message}`);
