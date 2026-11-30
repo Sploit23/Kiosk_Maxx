@@ -435,8 +435,15 @@ function fetchJson(port, urlPath, host = '127.0.0.1', timeout = 2000) {
   });
 }
 
+// 2500ms era agressivo demais pra PC recem-instalado (PyInstaller onefile
+// reextrai e o antivirus rescaneia a cada start, deixando a 1a resposta mais
+// lenta) -- o app concluia "travado", matava um importador que so estava
+// devagar, e cada reinicio forcava reescanear do zero, piorando a volta
+// seguinte (achado em 29-30/11 no PC_colombo: WinError 10053 nos logs do
+// importador = conexao abortada por TIMEOUT do cliente, nao o processo
+// caindo sozinho).
 async function importerStatus() {
-  return fetchJson(IMPORTER_PORT, '/api/status', '127.0.0.1', 2500);
+  return fetchJson(IMPORTER_PORT, '/api/status', '127.0.0.1', 6000);
 }
 
 async function waitImporterReady(proc, timeoutMs) {
@@ -662,12 +669,23 @@ function restartImporter() {
 
 // Rede de seguranca: se o importador cair depois do boot (orfao, antivirus,
 // update), tenta subir de novo a cada 30s em vez de ficar parado para sempre.
+//
+// Uma falta isolada pode ser so lentidao passageira (PC frio, antivirus
+// reescaneando o onefile) -- so reinicia depois de 2 faltas SEGUIDAS (60s
+// sem responder de verdade). Sem isso, um unico check lento jah derrubava um
+// importador saudavel, e o proprio reinicio forcava reescanear de novo,
+// criando um loop que so parava quando o PC "esquentava" sozinho (achado em
+// 29-30/11 no PC_colombo).
+let importerWatchdogMisses = 0;
 function startImporterWatchdog() {
   if (importerWatchdog) return;
   importerWatchdog = setInterval(async () => {
     if (importerStopping || importerBusy) return;
     const st = await importerStatus();
-    if (st && st.ok) { importerRestartCount = 0; return; }
+    if (st && st.ok) { importerRestartCount = 0; importerWatchdogMisses = 0; return; }
+    importerWatchdogMisses++;
+    if (importerWatchdogMisses < 2) return;
+    importerWatchdogMisses = 0;
     startImporter();
   }, 30000);
 }
