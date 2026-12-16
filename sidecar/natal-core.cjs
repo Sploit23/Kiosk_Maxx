@@ -2895,14 +2895,29 @@ function filaPortalItem(tipo, chave) {
 // Enfileira (ou atualiza) um registro. Reenfileirar o mesmo tipo+chave
 // ATUALIZA o payload em vez de duplicar (o snapshot do dia evolui com
 // as vendas que entram depois).
-function enfileirarPortal({ tipo, chave, payload } = {}) {
+//
+// prioridade=true coloca o item NA FRENTE da fila. É usado por cancelamento e
+// mudança de status: esses registros não podem esperar atrás de um backlog de
+// histórico (senão o admin só vê o cancelamento horas depois).
+function enfileirarPortal({ tipo, chave, payload, prioridade = false } = {}) {
   const t = String(tipo || '').trim();
   const c = String(chave || '').trim();
   if (!t || !c) return null;
+
+  const paraFrente = (item) => {
+    if (!prioridade) return;
+    const idx = filaPortal.indexOf(item);
+    if (idx > 0) {
+      filaPortal.splice(idx, 1);
+      filaPortal.unshift(item);
+    }
+  };
+
   const existente = filaPortalItem(t, c);
   if (existente) {
     if (payload !== undefined && payload !== null) existente.payload = payload;
     existente.atualizadoEm = Date.now();
+    paraFrente(existente);
     saveFilaPortal();
     return { item: existente, criado: false };
   }
@@ -2926,7 +2941,8 @@ function enfileirarPortal({ tipo, chave, payload } = {}) {
     ultimoErro: '',
     ultimoEnvioEm: null,
   };
-  filaPortal.push(item);
+  if (prioridade) filaPortal.unshift(item);
+  else filaPortal.push(item);
   saveFilaPortal();
   emit('portal:fila', { total: filaPortal.length });
   return { item, criado: true };
@@ -4647,7 +4663,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'POST' && p === '/api/portal/fila') {
       const body = JSON.parse((await readBody(req, 8 * 1024 * 1024)).toString() || '{}');
-      const r = enfileirarPortal({ tipo: body.tipo, chave: body.chave, payload: body.payload });
+      const r = enfileirarPortal({ tipo: body.tipo, chave: body.chave, payload: body.payload, prioridade: !!body.prioridade });
       if (!r) return sendJson(res, 400, { success: false, error: 'DADOS_INCOMPLETOS: tipo e chave são obrigatórios' });
       return sendJson(res, 200, {
         success: true,

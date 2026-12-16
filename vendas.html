@@ -4294,12 +4294,26 @@ async function renderImportConfigPanel(){
     </div>`;
   }).join('');
 }
-/* Enfileira um registro para o portal (dedup no sidecar por tipo+chave). */
-async function enfileirarPortal(tipo, chave, payload){
+/* Enfileira um registro para o portal (dedup no sidecar por tipo+chave).
+   prioridade=true fura a fila: usado por cancelamento/status, que não pode
+   esperar atrás de um backlog de histórico. */
+async function enfileirarPortal(tipo, chave, payload, opts = {}){
   try{
-    const r = await natalApi.filaPortalAdd({ tipo, chave, payload });
+    const r = await natalApi.filaPortalAdd({ tipo, chave, payload, prioridade: !!opts.prioridade });
     return !!(r && r.criado);
   }catch(e){ console.warn('[sync] não consegui enfileirar', tipo, chave, e); return false; }
+}
+
+/* Cancelamento/mudança de status sai na hora, mesmo no meio de um dreno:
+   enfileira o pedido na FRENTE da fila e dispara o envio sem esperar o ciclo
+   de sincronização (que pode estar ocupado com um backlog de histórico). */
+function enfileirarPedidoPrioritario(p){
+  if(!p) return;
+  const id = p._realId || p.id;
+  if(!id) return;
+  enfileirarPortal('pedido', id, montarPedidoPortal(p), { prioridade: true })
+    .then(() => drenarFilaPortal())
+    .catch(()=>{});
 }
 
 /* Guarda o caixa cru do sidecar (quem abriu, fundo, quem fechou, diferença)
@@ -4399,8 +4413,14 @@ async function enfileirarPendentesPortal(){
     if(p.status !== 'pago' && p.status !== 'cancelado') continue;
     const id = p._realId || p.id;
     const k = 'pedido:' + id;
-    if(naFila.has(k)) continue;
-    if(await enfileirarPortal('pedido', id, montarPedidoPortal(p))) novos++;
+    // Cancelamento (solicitação, aprovação ou recusa) fura a fila. Se o item
+    // já está na fila, reenfileira mesmo assim para ATUALIZAR o payload — sem
+    // isso o dreno mandaria o pedido antigo (pago) e a mudança só subiria no
+    // próximo ciclo de 5 min.
+    const prioridade = !!(p.cancelamentoSolicitado || p.status === 'cancelado'
+      || (p.cancelamentoDecisao && p.cancelamentoDecisao.status === 'recusado'));
+    if(naFila.has(k) && !prioridade) continue;
+    if(await enfileirarPortal('pedido', id, montarPedidoPortal(p), { prioridade })) novos++;
   }
 
   // 2) caixas: abertura e fechamento (quem abriu, fundo, quem fechou, diferença)
@@ -4504,59 +4524,111 @@ async function enviarItemFila(item, ident){
   }
 }
 
-/* Envia a fila para o portal. Para no primeiro erro (a rede caiu de novo) e
-   devolve tudo para a próxima rodada — nada se perde. */
+/* Dreno da outbox para o portal.
+   Antes eram no máximo 30 itens por rodada, e as rodadas só aconteciam a cada
+   5 min (ou num evento de venda): um backlog de 1.600 registros levava ~5 h
+   para subir. Agora, enquanto houver fila, o dreno continua em rodadas de 200
+   com um respiro entre os itens; se ainda sobrar fila, ele se re-agenda em
+   15 s. O teto de rodadas evita loop infinito se o portal recusar tudo. */
+const DRENO_LOTE = 200;          // itens por rodada
+const DRENO_MAX_RODADAS = 12;    // teto por passada (2.400 registros)
+const DRENO_PAUSA_MS = 120;      // respiro entre um item e outro (não martela o portal)
+const DRENO_REAGENDA_MS = 15000; // sobrou fila → volta em 15 s
+
+let _drenando = false;
+let _drenoTimer = null;
+
+function agendarDrenoSeguinte(elegiveis = _sync.pendentes){
+  if(_drenoTimer || !elegiveis) return;
+  _drenoTimer = setTimeout(() => {
+    _drenoTimer = null;
+    drenarFilaPortal().catch(()=>{});
+  }, DRENO_REAGENDA_MS);
+}
+
 async function drenarFilaPortal(){
-  const res = await natalApi.filaPortalList().catch(() => null);
-  if(!res || !res.success){ renderSyncChip(); return { ok: 0, pendentes: _sync.pendentes }; }
-  const itens = res.itens || [];
-  _sync.pendentes = itens.length;
-  renderSyncChip();
-  if(!itens.length) return { ok: 0, pendentes: 0 };
-
-  const ident = identidadeSync();
-  if(!ident){
-    // Sem loja/máquina definida não dá para enviar: o ⚙ Config explica o que fazer.
-    _sync.ultimoErro = 'Loja ou máquina não configurada neste kiosk';
-    renderSyncChip();
-    return { ok: 0, pendentes: itens.length };
-  }
-
+  if(_drenando) return { ok: 0, pendentes: _sync.pendentes };
+  _drenando = true;
   _sync.enviando = true; renderSyncChip();
-  let ok = 0, falhas = 0;
+  let ok = 0, falhas = 0, caiu = false;
+  let ident = null;
   try{
-    for(const item of itens.slice(0, 30)){
-      // Item com erro permanente repetido (ex.: ação que não existe no portal
-      // publicado) fica na fila, mas não bloqueia os seguintes nem martela o
-      // portal a cada tick.
-      if((item.tentativas || 0) >= 5) continue;
-      const r = await enviarItemFila(item, ident);
-      if(r === 'ok') ok++;
-      else if(r === 'offline') { falhas++; break; } // rede caiu → para a rodada
-      else falhas++; // erro de negócio → segue para o próximo
+    for(let rodada = 0; rodada < DRENO_MAX_RODADAS; rodada++){
+      const res = await natalApi.filaPortalList().catch(() => null);
+      if(!res || !res.success) break;
+      const itens = res.itens || [];
+      _sync.pendentes = itens.length;
+      renderSyncChip();
+      // Filtra ANTES do slice: um item envenenado (tentativas >= 5) no topo não
+      // pode bloquear os registros saudáveis que estão atrás dele.
+      const lote = itens.filter(i => (i.tentativas || 0) < 5).slice(0, DRENO_LOTE);
+      if(!lote.length) break;
+
+      if(!ident) ident = identidadeSync();
+      if(!ident){
+        // Sem loja/máquina definida não dá para enviar: o ⚙ Config explica.
+        _sync.ultimoErro = 'Loja ou máquina não configurada neste kiosk';
+        renderSyncChip();
+        break;
+      }
+
+      let okRodada = 0;
+      for(const item of lote){
+        const r = await enviarItemFila(item, ident);
+        if(r === 'ok'){ ok++; okRodada++; }
+        else if(r === 'offline'){ falhas++; caiu = true; break; } // rede caiu → para tudo
+        else falhas++; // erro de negócio → segue para o próximo
+        if(DRENO_PAUSA_MS) await new Promise(r => setTimeout(r, DRENO_PAUSA_MS));
+      }
+      if(caiu) break;
+      if(!okRodada) break; // nada avançou nesta rodada → não insiste
     }
   } finally {
+    _drenando = false;
     _sync.enviando = false;
   }
   const depois = await natalApi.filaPortalList().catch(() => null);
-  _sync.pendentes = (depois && depois.total) || Math.max(0, itens.length - ok);
+  let elegiveis = 0;
+  if(depois && depois.success){
+    _sync.pendentes = depois.total || 0;
+    elegiveis = (depois.itens || []).filter(i => (i.tentativas || 0) < 5).length;
+  } else {
+    _sync.pendentes = Math.max(0, (_sync.pendentes || 0) - ok);
+  }
   renderSyncChip();
-  if(ok) console.log('[sync] ' + ok + ' registro(s) enviados ao portal');
+  if(ok) console.log('[sync] ' + ok + ' registro(s) enviados ao portal' + (falhas ? ' (' + falhas + ' com erro)' : ''));
+  // Sem rede não re-agenda (o evento "online" e a varredura de 5 min cuidam);
+  // se sobraram itens saudáveis, continua em 15 s.
+  if(!caiu) agendarDrenoSeguinte(elegiveis);
   return { ok, falhas, pendentes: _sync.pendentes };
 }
 
 /* Sincronização completa: enfileira o que falta e tenta enviar. */
 let _syncTimer = null;
 let _sincronizando = false;
+let _syncPendente = false;
 async function sincronizarComPortal(){
-  if(_sincronizando) return { ok: 0, pendentes: _sync.pendentes };
+  // Já existe um dreno/sincronização rodando? Não perde o pedido: marca para
+  // rodar uma passada extra assim que a atual terminar (ex.: cancelamento
+  // solicitado no meio do dreno de um backlog).
+  if(_sincronizando || _drenando){
+    _syncPendente = true;
+    return { ok: 0, pendentes: _sync.pendentes };
+  }
   _sincronizando = true;
+  _syncPendente = false; // esta passada já enfileira+drena o estado atual
   try{
     await garantirIdentidade().catch(()=>null);
     await enfileirarPendentesPortal();
     await drenarFilaPortal();
   }catch(e){ console.warn('[sync] falha na sincronização:', e); }
-  finally{ _sincronizando = false; }
+  finally{
+    _sincronizando = false;
+    if(_syncPendente){
+      _syncPendente = false;
+      agendarSincronizacao(600);
+    }
+  }
   return { ok: 0, pendentes: _sync.pendentes };
 }
 function agendarSincronizacao(msec = 800){
@@ -11522,7 +11594,7 @@ function efetivarCancelamento(p, itensReais, itensQueVoltam, senha, motivo, perd
       toast('⚠ Cancelamento não foi salvo no servidor — o pedido pode voltar como pago. Tente novamente.');
     }
   })();
-  agendarPedidosPortal(500);
+  enfileirarPedidoPrioritario(p);
   renderRibbonChip();
   renderCombos();
   const perdidos = itensPerdidos.length;
@@ -11553,7 +11625,7 @@ function solicitarCancelamentoPortal(p){
       cancelamentoDecisao: null,
     }).catch(e=> console.warn('[pdv] falha ao solicitar cancelamento:', e));
   }catch(e){ console.warn('[pdv] falha ao solicitar cancelamento:', e); }
-  agendarPedidosPortal(300);
+  enfileirarPedidoPrioritario(p);
   renderPedidosScreen();
   toast(`Cancelamento do ${p.id} solicitado ao administrador`);
 }
@@ -11570,7 +11642,7 @@ function desfazerCancelamentoPortal(p){
       cancelamentoSolicitadoPor: '',
     }).catch(e=> console.warn('[pdv] falha ao desfazer solicitação:', e));
   }catch(e){ console.warn('[pdv] falha ao desfazer solicitação:', e); }
-  agendarPedidosPortal(300);
+  enfileirarPedidoPrioritario(p);
   closeModal();
   renderPedidosScreen();
   toast(`Solicitação de cancelamento do ${p.id} desfeita`);
@@ -11607,7 +11679,7 @@ async function verificarCancelamentosPortal(){
             cancelamentoDecisao: { status:'recusado', decididoEm: d.decididoEm || '' },
           }).catch(()=>{});
         }catch{}
-        agendarPedidosPortal(300);
+        enfileirarPedidoPrioritario(p);
         renderPedidosScreen();
         toast(`Cancelamento do ${p.id} recusado pelo administrador`);
       }
