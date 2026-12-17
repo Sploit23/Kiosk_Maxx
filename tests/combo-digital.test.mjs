@@ -99,6 +99,61 @@ test('combo com apenas 1 digital continua com 1 digital', () => {
   assert.equal(totalDigital(combo.itens), 1);
 });
 
+test('normalizador preserva a opcao de escolher outra foto para o digital', () => {
+  const liberado = normalizar({
+    id: 'foto-10x15-digital-2',
+    nome: 'FOTO 10X15 + Digital',
+    valorCombo: 38,
+    digitalOutraFoto: true,
+    itens: [
+      { produtoId: '10x15', tipoProduto: 'tamanho', qtd: 1 },
+      { produtoId: 'foto-digital', tipoProduto: 'extra', qtd: 1 },
+    ],
+  });
+  assert.equal(liberado.digitalOutraFoto, true);
+
+  const padrao = normalizar({
+    id: 'foto-10x15-digital-legado',
+    nome: 'FOTO 10X15 + Digital',
+    valorCombo: 38,
+    itens: [
+      { produtoId: '10x15', tipoProduto: 'tamanho', qtd: 1 },
+      { produtoId: 'foto-digital', tipoProduto: 'extra', qtd: 1 },
+    ],
+  });
+  assert.equal(padrao.digitalOutraFoto, false);
+});
+
+test('portal expoe a opcao digitalOutraFoto no catalogo e no admin', () => {
+  const php = ler('backend', 'api.php');
+  assert.match(php, /digitalOutraFoto/);
+  const admin = ler('backend', 'admin.html');
+  assert.match(admin, /cat-c-digital-outra/);
+  assert.match(admin, /digitalOutraFoto/);
+  assert.match(ler('vendas.html'), /function abrirEscolhaDigitalCombo/);
+});
+
+test('so libera a escolha de outra foto quando o combo tem digital e a opcao esta marcada', () => {
+  const html = ler('vendas.html');
+  const nomes = ['comboTemFotoDigital', 'comboQtdDigital', 'comboPermiteEscolherDigital'];
+  const fonte = nomes.map((nome) => extrairFuncao(html, nome)).join('\n');
+  const api = new Function(fonte + '\nreturn { comboTemFotoDigital, comboQtdDigital, comboPermiteEscolherDigital };')();
+
+  const combo = {
+    nome: '10x15 + 2 digitais',
+    digitalOutraFoto: true,
+    itens: [
+      { produtoId: '10x15', tipoProduto: 'tamanho', qtd: 1 },
+      { produtoId: 'foto-digital', tipoProduto: 'extra', qtd: 2 },
+    ],
+  };
+  assert.equal(api.comboTemFotoDigital(combo), true);
+  assert.equal(api.comboQtdDigital(combo), 2);
+  assert.equal(api.comboPermiteEscolherDigital(combo), true);
+  assert.equal(api.comboPermiteEscolherDigital({ ...combo, digitalOutraFoto: false }), false);
+  assert.equal(api.comboPermiteEscolherDigital({ ...combo, itens: [combo.itens[0]] }), false);
+});
+
 const CATALOGO_TESTE = {
   '10x15': 20,
   '15x20': 30,
@@ -249,4 +304,42 @@ test('combo sem digital continua aceitando itens de fotos diferentes', () => {
   ], [COMBO_SEM_DIGITAL]);
 
   assert.equal(descontos(cart).length, 1);
+});
+
+test('combo com digitalOutraFoto aceita digital de outra foto', () => {
+  const combo = { ...COMBO_DIGITAL, id: 'combo-teste-digital-outra', digitalOutraFoto: true };
+  const cart = calcular([
+    item('10x15', 'tamanho', 'S1/a.jpg'),
+    item('porta-retrato-10x15', 'extra', 'S1/a.jpg'),
+    item('foto-digital', 'extra', 'S1/b.jpg'),
+  ], [combo]);
+
+  const desc = descontos(cart);
+  assert.equal(desc.length, 1);
+  assert.equal(desc[0].preco, -25);
+});
+
+test('combo com digitalOutraFoto ainda exige uma foto vinculada no digital', () => {
+  const combo = { ...COMBO_DIGITAL, id: 'combo-teste-digital-outra', digitalOutraFoto: true };
+  const cart = calcular([
+    item('10x15', 'tamanho', 'S1/a.jpg'),
+    item('porta-retrato-10x15', 'extra', 'S1/a.jpg'),
+    item('foto-digital', 'extra', null),
+  ], [combo]);
+
+  assert.equal(descontos(cart).length, 0);
+});
+
+test('combo de 2 fotos + 2 digitais com digitalOutraFoto aceita digitais de outras fotos', () => {
+  const combo = { ...COMBO_2X2, id: 'combo-teste-2x2-outra', digitalOutraFoto: true };
+  const cart = calcular([
+    item('10x15', 'tamanho', 'S1/a.jpg'),
+    item('15x20', 'tamanho', 'S1/b.jpg'),
+    item('foto-digital', 'extra', 'S1/c.jpg'),
+    item('foto-digital', 'extra', 'S1/d.jpg'),
+  ], [combo]);
+
+  const desc = descontos(cart);
+  assert.equal(desc.length, 1);
+  assert.equal(desc[0].qtd, 1);
 });

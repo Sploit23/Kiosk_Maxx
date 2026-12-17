@@ -5077,6 +5077,7 @@ function catNormalizar(cat){
       var row = {
         id:String(c.id), nome:c.nome||c.id, valorCombo:Number(c.valorCombo)||0,
         inline:!!c.inline, encarte:!!c.encarte,
+        digitalOutraFoto:!!c.digitalOutraFoto,
         itens:(c.itens||[]).map(function(it){ return { produtoId:String(it.produtoId), qtd:Number(it.qtd)||1 }; }),
         lojas:catLojasArr(c.lojas),
       };
@@ -5175,6 +5176,7 @@ function renderCatalogo(){
     var corpo = c.modo==='slots'
       ? '<div class="cat-hint">Combo por slots — regras do catálogo oficial preservadas (as fotos/obrigatórios são definidos pelo modelo de slots).</div>'
       : '<div class="cat-ci-list">'+itens+'<button class="btn btn-ghost cat-ci-add">+ Item</button></div>';
+    corpo += '<label class="cat-chk cat-digital-outra-line" style="display:block;margin-top:6px;white-space:normal;"><input type="checkbox" class="cat-c-digital-outra"'+(c.digitalOutraFoto?' checked':'')+'> Envio digital: deixar o operador escolher outra foto (ou manter a mesma da impressão)</label>';
     return '<div class="cat-combo" data-id="'+escAttr(c.id)+'">'+
       '<div class="cat-row">'+
         '<input class="form-input cat-c-nome" value="'+escAttr(c.nome)+'" placeholder="Nome do combo">'+
@@ -5220,6 +5222,8 @@ function coletarCatalogoDoDom(){
     c.valorCombo = isNaN(p) ? 0 : p;
     c.inline = !el.querySelector('.cat-c-exibir').checked;
     c.encarte = el.querySelector('.cat-c-encarte').checked;
+    var outra = el.querySelector('.cat-c-digital-outra');
+    c.digitalOutraFoto = !!(outra && outra.checked);
     c.lojas = catLojasDoDom(el);
     Array.prototype.slice.call(el.querySelectorAll('.cat-ci')).forEach(function(ci, idx){
       if(!c.itens[idx]) return;
@@ -5276,7 +5280,7 @@ function abrirNovoCatalogo(tipo){
     } else if(tipo==='extra'){
       catalogoEdit.extras.push({ id:id, label:nome, preco:0, oculto:false, digital:false, nota:'', lojas:[] });
     } else {
-      catalogoEdit.combos.push({ id:id, nome:nome, valorCombo:0, inline:false, encarte:false, itens:[], lojas:[] });
+      catalogoEdit.combos.push({ id:id, nome:nome, valorCombo:0, inline:false, encarte:false, digitalOutraFoto:false, itens:[], lojas:[] });
     }
     closePortalModal();
     renderCatalogo();

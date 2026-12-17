@@ -4837,7 +4837,8 @@ function normalizarExtraPortal(e){
 function normalizarComboPortal(c){
   const combo = {
     id: String(c.id || ''), nome: String(c.nome || c.id), valorCombo: Number(c.valorCombo) || 0,
-    inline: !!c.inline, encarte: !!c.encarte, tamanhoAlvo: c.tamanhoAlvo || undefined,
+    inline: !!c.inline, encarte: !!c.encarte, digitalOutraFoto: !!c.digitalOutraFoto,
+    tamanhoAlvo: c.tamanhoAlvo || undefined,
     itens: (Array.isArray(c.itens) ? c.itens : []).map(it => ({
       produtoId: String(it.produtoId || ''),
       tipoProduto: it.tipoProduto === 'tamanho' ? 'tamanho' : 'extra',
@@ -6722,7 +6723,93 @@ function comboTemFotoDigital(combo){
   return itens.some(it => it && it.produtoId === 'foto-digital');
 }
 
-function comboDigitaisCasadas(itens){
+function comboQtdDigital(combo){
+  if(!combo) return 0;
+  const itens = combo.modo === 'slots'
+    ? ((combo.regras && combo.regras.obrigatorios) || [])
+    : (combo.itens || []);
+  return itens
+    .filter(it => it && it.produtoId === 'foto-digital')
+    .reduce((s, it) => s + Math.max(1, Number(it.qtd) || 1), 0);
+}
+
+function comboPermiteEscolherDigital(combo){
+  return !!(combo && combo.digitalOutraFoto && comboTemFotoDigital(combo));
+}
+
+function seedsPadraoDigitalCombo(combo, opts={}){
+  const n = comboQtdDigital(combo);
+  const slots = Array.isArray(opts.slots) ? opts.slots : null;
+  if(slots && slots.length){
+    const out = [];
+    for(let i = 0; i < n; i++){
+      const slot = slots[Math.min(i, slots.length - 1)];
+      out.push(slot && slot.fotoSeed ? slot.fotoSeed : null);
+    }
+    return out;
+  }
+  const fotos = (currentSession && currentSession.fotos) || [];
+  const base = opts.fotoSeed
+    || (currentFoto && currentFoto.seed)
+    || (fotos[0] && fotos[0].seed)
+    || null;
+  return Array.from({ length: n }, () => base);
+}
+
+function abrirEscolhaDigitalCombo(combo, seedsPadrao, onConfirm){
+  const fotos = (currentSession && currentSession.fotos) || [];
+  if(!fotos.length){
+    toast('⚠ Sessão sem fotos para escolher o envio digital');
+    return;
+  }
+  const n = Math.max(comboQtdDigital(combo), (seedsPadrao || []).length, 1);
+  const nomeFoto = (f) => f.filename || f.name || f.seed;
+  const selStyle = 'width:100%;padding:10px;border-radius:8px;background:var(--navy-850);color:var(--cream-100);border:1px solid var(--navy-line);font-size:13px;font-family:Arial,sans-serif;outline:none;';
+  let campos = '';
+  for(let i = 0; i < n; i++){
+    const padrao = (seedsPadrao && seedsPadrao[i]) || (fotos[0] && fotos[0].seed) || '';
+    const optsHtml = fotos.map(f => {
+      const label = escHtml(nomeFoto(f)) + (String(f.seed) === String(padrao) ? ' (mesma foto da impressão)' : '');
+      return `<option value="${escHtml(f.seed)}"${String(f.seed) === String(padrao) ? ' selected' : ''}>${label}</option>`;
+    }).join('');
+    campos += `<div style="margin-bottom:12px;">
+      <div style="font-size:12px;color:var(--gold-300);margin-bottom:6px;">${n > 1 ? `Envio digital ${i + 1}` : 'Foto para o envio digital'}</div>
+      <select class="combo-digital-foto" data-digital-idx="${i}" style="${selStyle}">${optsHtml}</select>
+    </div>`;
+  }
+  openModal(`
+    <div class="modal-head">
+      <div><div class="modal-step-label">Combo com envio digital</div><h3>${escHtml(combo.nome)}</h3></div>
+      <button class="modal-close" id="combo-digital-fechar">×</button>
+    </div>
+    <p class="modal-sub">Escolha a foto que vai para o envio digital. Deixe a mesma foto da impressão para manter o padrão, ou selecione outra foto da sessão.</p>
+    ${campos}
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="btn-secondary" id="combo-digital-cancelar" style="flex:1;">Cancelar</button>
+      <button class="btn-primary" id="combo-digital-confirmar" style="flex:1;">Aplicar combo</button>
+    </div>
+  `);
+  const cancelar = () => closeModal();
+  document.getElementById('combo-digital-fechar').addEventListener('click', cancelar);
+  document.getElementById('combo-digital-cancelar').addEventListener('click', cancelar);
+  document.getElementById('combo-digital-confirmar').addEventListener('click', ()=>{
+    const selects = [...document.querySelectorAll('.combo-digital-foto')];
+    const seeds = [];
+    for(const sel of selects){
+      const seed = String(sel.value || '');
+      if(!seed){ toast('⚠ Escolha a foto do envio digital'); return; }
+      seeds.push(seed);
+    }
+    if(new Set(seeds).size !== seeds.length){
+      toast('⚠ Escolha uma foto diferente para cada envio digital');
+      return;
+    }
+    closeModal();
+    onConfirm(seeds);
+  });
+}
+
+function comboDigitaisCasadas(itens, permitirOutra=false){
   const digitais = (itens || []).filter(it => it && it.produtoId === 'foto-digital');
   if(!digitais.length) return true;
   const fotos = (itens || []).filter(it => it && it.tipo === 'tamanho' && it.fotoSeed);
@@ -6730,6 +6817,7 @@ function comboDigitaisCasadas(itens){
   for(const digital of digitais){
     const seed = String(digital.fotoSeed || '');
     if(!seed) return false;
+    if(permitirOutra) continue;
     const idx = fotos.findIndex((foto, i) => !usadas.has(i) && String(foto.fotoSeed || '') === seed);
     if(idx < 0) return false;
     usadas.add(idx);
@@ -6772,9 +6860,10 @@ function _autoComboEscolherEntradas(recipe, entradas, usados, exigirDigital){
   }
   const escolhidos = [];
   const usadosLocal = new Set();
+  const permitirOutra = !!(recipe.combo && recipe.combo.digitalOutraFoto);
   function buscar(pos){
     if(pos >= slots.length){
-      return !exigirDigital || comboDigitaisCasadas(escolhidos.map(e=>e.item)) ? escolhidos.slice() : null;
+      return !exigirDigital || comboDigitaisCasadas(escolhidos.map(e=>e.item), permitirOutra) ? escolhidos.slice() : null;
     }
     const req = slots[pos];
     for(const e of (porChave.get(req.key) || [])){
@@ -7009,6 +7098,7 @@ function renderCombos(){
       <div class="oc-name">${escHtml(combo.nome)}</div>
       <div class="combo-itens">${escHtml(descricao)}${ehEncarteLegado?` · estoque: ${saldoFisico('item-encarte') ?? '—'}`:''}</div>
       ${ehEncarteLegado ? `<div class="combo-itens" style="color:var(--gold-300)">⚠ Seleciona 2 fotos 15x20 ao montar o combo</div>` : (multiFotos ? `<div class="combo-itens" style="color:var(--gold-300)">Monte foto por foto: escolha e ajuste cada uma</div>` : '')}
+      ${comboPermiteEscolherDigital(combo) ? `<div class="combo-itens" style="color:var(--gold-300)">📲 Envio digital: mesma foto ou escolher outra</div>` : ''}
       <div class="combo-bottom">
         <div class="combo-precos">
           ${somaIndividual>combo.valorCombo?`<span class="combo-de">${fmt(somaIndividual)}</span>`:''}
@@ -7050,7 +7140,7 @@ function abrirComboSlots(combo){
     toast('⚠ Este combo não tem slots configurados');
     return;
   }
-  const fotosSessao = (currentSession.fotos||[]).map(f=>({seed:f.seed, name:f.name}));
+  const fotosSessao = (currentSession.fotos||[]).map(f=>({seed:f.seed, name:f.filename || f.name}));
   if(!fotosSessao.length){
     toast('⚠ Sessão sem fotos para montar o combo');
     return;
@@ -7081,7 +7171,6 @@ function abrirComboSlots(combo){
   });
   document.getElementById('combo-slots-confirmar').addEventListener('click', ()=>{
     const slotsParaAplicar = [];
-    const itens = [];
     for(let i=0;i<slots.length;i++){
       const seed = selecionados[i];
       if(!seed){
@@ -7111,24 +7200,33 @@ function abrirComboSlots(combo){
         overlayVariant: '1',
         logo: includeLogo,
       });
-      itens.push({ produtoId: produto.id, tipoProduto: 'tamanho', qtd: 1 });
     }
     if(!slotsParaAplicar.length){
       toast('⚠ Selecione ao menos uma foto');
       return;
     }
-    obrig.forEach(o=>{
-      itens.push({
-        produtoId: o.produtoId,
-        tipoProduto: o.tipo === 'tamanho' ? 'tamanho' : 'extra',
-        qtd: Math.max(1, Number(o.qtd)||1),
+    const aplicarSlots = (digitalSeeds) => {
+      const itens = slotsParaAplicar.map(s => ({ produtoId: s.produtoId, tipoProduto: 'tamanho', qtd: 1 }));
+      obrig.forEach(o=>{
+        itens.push({
+          produtoId: o.produtoId,
+          tipoProduto: o.tipo === 'tamanho' ? 'tamanho' : 'extra',
+          qtd: Math.max(1, Number(o.qtd)||1),
+        });
       });
-    });
-    if(aplicarComboComSlots({ ...combo, itens }, slotsParaAplicar)){
-      closeModal();
-      renderThumbs();
-      renderOptions();
-      renderFrame();
+      if(aplicarComboComSlots({ ...combo, itens }, slotsParaAplicar, { digitalSeeds })){
+        closeModal();
+        renderThumbs();
+        renderOptions();
+        renderFrame();
+        renderCombos();
+      }
+    };
+    if(comboPermiteEscolherDigital(combo)){
+      const seedsPadrao = seedsPadraoDigitalCombo(combo, { slots: slotsParaAplicar });
+      abrirEscolhaDigitalCombo(combo, seedsPadrao, aplicarSlots);
+    } else {
+      aplicarSlots();
     }
   });
 }
@@ -7236,14 +7334,23 @@ function aplicarComboMultiFotoPendente(){
   currentTamanho = null;
   overlayVariant = '1';
   resetCrop();
-  const ok = aplicarComboComSlots(combo, slots);
-  renderThumbs();
-  renderOptions();
-  renderFrame();
-  if(ok && nextPos && combo && nextPos.comboId === combo.id) nextPos.next();
+  const concluir = (digitalSeeds) => {
+    const ok = aplicarComboComSlots(combo, slots, { digitalSeeds });
+    renderThumbs();
+    renderOptions();
+    renderFrame();
+    renderCombos();
+    if(ok && nextPos && combo && nextPos.comboId === combo.id) nextPos.next();
+  };
+  if(comboPermiteEscolherDigital(combo)){
+    const seedsPadrao = seedsPadraoDigitalCombo(combo, { slots });
+    abrirEscolhaDigitalCombo(combo, seedsPadrao, concluir);
+  } else {
+    concluir();
+  }
 }
 
-function aplicarComboComSlots(combo, slots){
+function aplicarComboComSlots(combo, slots, opts={}){
   if(!combo || !currentSession || !Array.isArray(combo.itens) || !combo.itens.length) return false;
   const itens = combo.itens;
   const qtdPorProduto = new Map();
@@ -7343,7 +7450,30 @@ function aplicarComboComSlots(combo, slots){
       continue;
     }
     if(it.produtoId === 'foto-digital'){
-      aplicarEstadoSlot(slots[Math.min(digitalIndex, slots.length-1)]);
+      const seedEscolhida = Array.isArray(opts.digitalSeeds) ? opts.digitalSeeds[digitalIndex] : null;
+      const slotPadrao = slots[Math.min(digitalIndex, slots.length-1)];
+      const seedPadrao = slotPadrao && slotPadrao.fotoSeed ? String(slotPadrao.fotoSeed) : '';
+      if(seedEscolhida && String(seedEscolhida) !== seedPadrao){
+        const slotEscolhido = slots.find(s=>String(s.fotoSeed || '') === String(seedEscolhida));
+        if(slotEscolhido){
+          aplicarEstadoSlot(slotEscolhido);
+        } else {
+          const outraFoto = (currentSession.fotos||[]).find(f=>f.seed===seedEscolhida);
+          if(!outraFoto){
+            desfazer();
+            toast('⚠ A foto escolhida para o envio digital não está mais disponível');
+            return false;
+          }
+          currentFoto = outraFoto;
+          currentTamanho = null;
+          zoom = 100; offX = 0; offY = 0; rotation = 0; luz = 0;
+          currentOrientation = 'paisagem';
+          overlayVariant = '1';
+          includeLogo = false;
+        }
+      } else {
+        aplicarEstadoSlot(slotPadrao);
+      }
       digitalIndex++;
     } else if(slots[0]){
       aplicarEstadoSlot(slots[0]);
@@ -7355,7 +7485,7 @@ function aplicarComboComSlots(combo, slots){
     item.comboAplicadoId = combo.id;
     adicionados.push(item);
   }
-  if(comboTemFotoDigital(combo) && !comboDigitaisCasadas(adicionados)){
+  if(comboTemFotoDigital(combo) && !comboDigitaisCasadas(adicionados, !!combo.digitalOutraFoto)){
     desfazer();
     toast('Digital e foto precisam ser da mesma imagem');
     return false;
@@ -7388,13 +7518,24 @@ function comboTamanhoAjustavel(combo){
 function aplicarComboPendente(){
   if(!pendingComboId || pendingComboSlots) return;
   const id = pendingComboId;
-  if(aplicarCombo(id) === false) return;
-  limparComboPendente();
-  currentTamanho = null;
-  overlayVariant = '1';
-  resetCrop();
-  renderOptions();
-  renderFrame();
+  const combo = COMBOS.find(c=>c.id===id);
+  const concluir = (opts={}) => {
+    if(aplicarCombo(id, opts) === false) return false;
+    limparComboPendente();
+    currentTamanho = null;
+    overlayVariant = '1';
+    resetCrop();
+    renderOptions();
+    renderFrame();
+    renderCombos();
+    return true;
+  };
+  if(comboPermiteEscolherDigital(combo)){
+    const seedsPadrao = seedsPadraoDigitalCombo(combo, { fotoSeed: currentFoto ? currentFoto.seed : null });
+    abrirEscolhaDigitalCombo(combo, seedsPadrao, (digitalSeeds)=>{ concluir({ digitalSeeds }); });
+    return;
+  }
+  concluir();
 }
 
 function addCombo(comboId, skipAdjust=false){
@@ -7433,10 +7574,18 @@ function addCombo(comboId, skipAdjust=false){
     return;
   }
 
+  if(comboPermiteEscolherDigital(combo)){
+    const seedsPadrao = seedsPadraoDigitalCombo(combo, { fotoSeed: currentFoto ? currentFoto.seed : null });
+    abrirEscolhaDigitalCombo(combo, seedsPadrao, (digitalSeeds)=>{
+      aplicarCombo(comboId, { digitalSeeds });
+      renderCombos();
+    });
+    return;
+  }
   aplicarCombo(comboId);
 }
 
-function aplicarCombo(comboId){
+function aplicarCombo(comboId, opts={}){
   const combo = COMBOS.find(c=>c.id===comboId);
   if(!combo || !currentSession) return false;
   if(!currentFoto) currentFoto = currentSession.fotos[0];
@@ -7485,13 +7634,29 @@ function aplicarCombo(comboId){
   // adiciona os itens do zero + linha de desconto que fecha no valor do combo
   let somaIndividual = 0;
   const adicionados = [];
+  const prevEstado = {
+    currentFoto, currentTamanho, zoom, offX, offY, rotation, luz,
+    currentOrientation, overlayVariant, includeLogo,
+  };
+  const restaurarEstado = ()=>{
+    currentFoto = prevEstado.currentFoto;
+    currentTamanho = prevEstado.currentTamanho;
+    zoom = prevEstado.zoom; offX = prevEstado.offX; offY = prevEstado.offY;
+    rotation = prevEstado.rotation; luz = prevEstado.luz;
+    currentOrientation = prevEstado.currentOrientation;
+    overlayVariant = prevEstado.overlayVariant;
+    includeLogo = prevEstado.includeLogo;
+  };
   const desfazerAdicionados = ()=>{
     for(const add of adicionados){
       cart = cart.filter(x => x.cartId !== add.cartId);
       if(chaveFisica(add.produtoId)) devolverEstoqueFisico(add.produtoId, add.qtd||1);
     }
+    restaurarEstado();
     renderCart();
   };
+  const digitalSeeds = Array.isArray(opts.digitalSeeds) ? opts.digitalSeeds : null;
+  let digitalIndex = 0;
   for(const it of combo.itens){
     const p = catalogLookup(it.produtoId, it.tipoProduto);
     if(!p){
@@ -7500,6 +7665,39 @@ function aplicarCombo(comboId){
       return false;
     }
     somaIndividual += (Number(p.preco)||0)*it.qtd;
+    if(it.produtoId === 'foto-digital'){
+      // addToCart força qtd=1 no envio digital (cada item tem sua própria foto),
+      // então um combo com 2 digitais entra como 2 itens separados.
+      const qtdDigital = Math.max(1, Number(it.qtd) || 1);
+      for(let u = 0; u < qtdDigital; u++){
+        const seedEscolhida = digitalSeeds ? digitalSeeds[digitalIndex] : null;
+        digitalIndex++;
+        if(seedEscolhida && (!currentFoto || String(seedEscolhida) !== String(currentFoto.seed))){
+          const outraFoto = (currentSession.fotos||[]).find(f=>f.seed===seedEscolhida);
+          if(!outraFoto){
+            desfazerAdicionados();
+            toast('⚠ A foto escolhida para o envio digital não está mais disponível');
+            return false;
+          }
+          currentFoto = outraFoto;
+          currentTamanho = null;
+          zoom = 100; offX = 0; offY = 0; rotation = 0; luz = 0;
+          currentOrientation = 'paisagem';
+          overlayVariant = '1';
+          includeLogo = false;
+        }
+        const item = addToCart(it.tipoProduto, it.produtoId, p.label, p.preco, 1);
+        if(!item){
+          desfazerAdicionados();
+          toast(`⚠ Não foi possível aplicar o combo "${combo.nome}" completo`);
+          return false;
+        }
+        item.comboAplicadoId = combo.id;
+        adicionados.push(item);
+        restaurarEstado();
+      }
+      continue;
+    }
     const item = addToCart(it.tipoProduto, it.produtoId, p.label, p.preco, it.qtd);
     if(!item){
       desfazerAdicionados();
@@ -7509,11 +7707,12 @@ function aplicarCombo(comboId){
     item.comboAplicadoId = combo.id;
     adicionados.push(item);
   }
-  if(comboTemFotoDigital(combo) && !comboDigitaisCasadas(adicionados)){
+  if(comboTemFotoDigital(combo) && !comboDigitaisCasadas(adicionados, !!combo.digitalOutraFoto)){
     desfazerAdicionados();
     toast('Digital e foto precisam ser da mesma imagem');
     return false;
   }
+  restaurarEstado();
   const diferenca = +(somaIndividual - combo.valorCombo).toFixed(2);
   if(diferenca > 0){
     cart.push({

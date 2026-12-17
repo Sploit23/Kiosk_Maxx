@@ -988,6 +988,9 @@ function sanitizarCatalogo($cat): ?array
         }
         if (!empty($it['inline'])) $row['inline'] = true;
         if (!empty($it['encarte'])) $row['encarte'] = true;
+        // Combo com envio digital: quando marcado, o PDV deixa o operador
+        // escolher outra foto para o envio digital (ou manter a mesma).
+        if (!empty($it['digitalOutraFoto'])) $row['digitalOutraFoto'] = true;
         $alvo = catId($it['tamanhoAlvo'] ?? '');
         if ($alvo !== '') $row['tamanhoAlvo'] = $alvo;
         $lojas = catLojas($it['lojas'] ?? []);
