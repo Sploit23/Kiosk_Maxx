@@ -2107,6 +2107,14 @@ try {
                     ? array_values(array_map('strval', $pd['itensPerdidos']))
                     : (is_array($anterior['itensPerdidos'] ?? null) ? $anterior['itensPerdidos'] : []),
                 'guiaImpressa' => !empty($pd['guiaImpressa']),
+                // Primeira chegada ao portal — gravada só na PRIMEIRA vez que o
+                // pedido aparece aqui; reenvio/atualização de status não muda.
+                // É o que mede "venda → portal" no dashboard (Sincronização).
+                // Pedido que já existia antes desta versão fica sem o campo
+                // (null) para nunca inventar um atraso que não foi medido.
+                'recebidoEm' => is_array($anterior)
+                    ? (array_key_exists('recebidoEm', $anterior) ? $anterior['recebidoEm'] : null)
+                    : gmdate('c'),
                 'enviadoEm' => gmdate('c'),
             ];
 
@@ -2304,12 +2312,24 @@ try {
             $db = db();
             $lojas = $db['lojas'];
             $cx = conexaoPorLoja();
+            // "PDV vivo": cada kiosk pareado confirma presença em kiosk.pair
+            // (a cada 5 min com o app aberto). É separado do envio de dados —
+            // loja parada sem vender não manda venda, mas continua viva.
+            $contato = [];
+            foreach ((array) ($db['devices'] ?? []) as $d) {
+                if (!is_array($d)) continue;
+                $lidDev = (string) ($d['lojaId'] ?? '');
+                $emDev = (string) ($d['atualizadoEm'] ?? '');
+                if ($lidDev === '' || $emDev === '') continue;
+                if (!isset($contato[$lidDev]) || $emDev > $contato[$lidDev]) $contato[$lidDev] = $emDev;
+            }
             foreach ($lojas as &$l) {
                 $id = (string) ($l['id'] ?? '');
                 $c = $cx[$id] ?? ['ultimaConexao' => '', 'conexaoDelta' => null, 'online' => false];
                 $l['ultimaConexao'] = $c['ultimaConexao'];
                 $l['conexaoDelta'] = $c['conexaoDelta'];
                 $l['online'] = $c['online'];
+                $l['ultimoContatoPdv'] = $contato[$id] ?? '';
             }
             unset($l);
             respond([

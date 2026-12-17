@@ -133,6 +133,17 @@ test('portal expoe a opcao digitalOutraFoto no catalogo e no admin', () => {
   assert.match(ler('vendas.html'), /function abrirEscolhaDigitalCombo/);
 });
 
+test('portal mantem o painel de sincronizacao das lojas (totens)', () => {
+  const admin = ler('backend', 'admin.html');
+  assert.match(admin, /id="card-sync"/);
+  assert.match(admin, /Sincroniza..o das lojas/);
+  assert.match(admin, /function renderSyncCard/);
+  assert.match(admin, /ultimoContatoPdv/);
+  const php = ler('backend', 'api.php');
+  assert.match(php, /'recebidoEm'/);
+  assert.match(php, /'ultimoContatoPdv'/);
+});
+
 test('so libera a escolha de outra foto quando o combo tem digital e a opcao esta marcada', () => {
   const html = ler('vendas.html');
   const nomes = ['comboTemFotoDigital', 'comboQtdDigital', 'comboPermiteEscolherDigital'];

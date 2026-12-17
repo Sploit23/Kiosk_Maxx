@@ -895,6 +895,16 @@ select.form-input{appearance:none;}
         </div>
       </div>
       <div class="kpi-grid" id="dash-kpis"></div>
+      <div class="card" id="card-sync">
+        <div class="section-head" style="margin-bottom:10px;">
+          <div>
+            <h3>Sincronização das lojas</h3>
+            <p id="sync-resumo">Verificando a última sincronização...</p>
+          </div>
+          <button class="btn btn-ghost" id="btn-sync-agora" type="button" style="padding:6px 10px;font-size:11px;">Atualizar agora</button>
+        </div>
+        <table id="dash-sync"></table>
+      </div>
       <div class="section-head"><div>
         <h2>Lojas — agora</h2>
         <p>Verde = ativa (aparece no login do kiosk) · Vermelho = inativa</p>
@@ -1744,6 +1754,7 @@ function iniciarAutoRefresh(){
   _autoRefreshTimer = setInterval(function(){
     if(!state.currentUser) return;
     state._vendasAt = 0; state._pedAt = 0; state._despAt = 0; state._paramAt = 0; state._estoqueAt = 0;
+    state._syncAt = 0;
     var s = currentScreen;
     if(s === 'dashboard') renderDashboard();
     else if(s === 'financeiro') renderFinanc();
@@ -1803,7 +1814,169 @@ function renderDashboard(){
   }).join('') : '<div class="card"><div class="empty">Nenhuma loja cadastrada ainda.</div></div>';
 
   renderDashSales();
+  renderSyncCard();
 }
+
+// ───────────────────────── SINCRONIZAÇÃO DAS LOJAS ─────────────────────────
+// "A venda chegou no portal?" — mostra a última resposta de cada PDV (o PDV
+// manda snapshot das vendas a cada 5 min e pedidos na hora; o servidor agrega
+// isso em lojas.list como ultimaConexao). Se parar de responder, o cartão fica
+// vermelho sozinho — sem ninguém precisar abrir o PDV da loja.
+var SYNC_TTL = 15000;
+function getSyncLojas(force){
+  if(force || !state._syncProm || !cacheFresh(state._syncAt)){
+    state._syncAt = Date.now();
+    state._syncProm = call('lojas.list', {}).then(function(res){
+      if(res && res.ok && Array.isArray(res.lojas)){
+        state.lojas = res.lojas;
+        if(Array.isArray(res.pendentes)) state.pendentes = res.pendentes;
+      }
+      return state.lojas || [];
+    }).catch(function(){ return state.lojas || []; });
+  }
+  return state._syncProm;
+}
+function syncMinutos(l){
+  if(l && l.conexaoDelta != null) return Math.max(0, l.conexaoDelta / 60);
+  var t = Date.parse((l && l.ultimaConexao) || '');
+  return isFinite(t) ? Math.max(0, (Date.now() - t) / 60000) : null;
+}
+// Status de sincronização. Vermelho só quando existe venda criada DEPOIS do
+// último contato (venda que não chegou). Depois disso, o que manda é o PDV
+// estar vivo (kiosk.pair a cada 5 min): loja sem venda não é loja quebrada.
+function syncPill(x){
+  if(x.pendente) return '<span class="pill pill-red">Venda não chegou</span>';
+  if(x.pdvMin != null && x.pdvMin <= 15) return '<span class="pill pill-green">OK</span>';
+  if(x.pdvMin == null || x.pdvMin > 45) return '<span class="pill pill-slate">PDV sem contato</span>';
+  return '<span class="pill pill-amber">Atrasada</span>';
+}
+function durTxt(min){
+  if(min == null || !isFinite(min)) return '—';
+  if(min < 1) return 'agora';
+  if(min < 60) return Math.round(min) + ' min';
+  var h = Math.floor(min / 60), m = Math.round(min % 60);
+  if(h < 24) return h + 'h' + (m ? ' ' + m + 'min' : '');
+  return Math.floor(h / 24) + 'd';
+}
+// Atraso real da venda: quando o pedido foi criado no PDV x quando o portal
+// recebeu pela PRIMEIRA vez (recebidoEm, gravado pelo api.php e nunca
+// sobrescrito por atualização de status). Pedidos antigos não têm recebidoEm.
+function atrasoSeg(p){
+  if(!p) return null;
+  var rec = Date.parse(p.recebidoEm || '');
+  var c = Date.parse(p.criadoEm || '');
+  if(!isFinite(rec) || !isFinite(c)) return null;
+  var s = (rec - c) / 1000;
+  return (s >= 0 && s < 21600) ? s : null;
+}
+function renderSyncCard(){
+  var tb = $('#dash-sync');
+  if(!tb) return;
+  Promise.all([getSyncLojas(), getPedidos()]).then(function(r){
+    var lojas = (r[0] || []).filter(function(l){ return !l.teste; });
+    var pedidos = state.pedidos || [];
+    var resumo = $('#sync-resumo');
+    if(!lojas.length){
+      tb.innerHTML = '<tr><td class="empty" colspan="7">Nenhuma loja cadastrada.</td></tr>';
+      if(resumo) resumo.textContent = 'Sem lojas para monitorar.';
+      return;
+    }
+    var hoje = dayStr(new Date());
+    var linhas = lojas.map(function(l){
+      var meus = pedidos.filter(function(p){ return (p.lojaId || '') === (l.id || ''); });
+      var novas = 0, ultimo = null;
+      meus.forEach(function(p){
+        if(pedidoDataDia(p) === hoje && String(p.status || '').toLowerCase() !== 'cancelado') novas++;
+        var t = Date.parse(p.criadoEm || '');
+        if(isFinite(t) && (!ultimo || t > ultimo.t)) ultimo = { t: t, p: p };
+      });
+      var syncTs = Date.parse(l.ultimaConexao || '');
+      var pdvTs = Date.parse(l.ultimoContatoPdv || '');
+      var pdvMin = isFinite(pdvTs) ? Math.max(0, (Date.now() - pdvTs) / 60000) : null;
+      // Venda criada depois do último contato = ela não chegou ao portal.
+      // 5 min de folga para diferença de relógio entre o PC da loja e o servidor.
+      var pendente = !!ultimo && (!isFinite(syncTs) || ultimo.t > syncTs + 300000);
+      return { l: l, min: syncMinutos(l), novas: novas, ultimo: ultimo, pendente: pendente,
+               pdvMin: pdvMin, atraso: ultimo ? atrasoSeg(ultimo.p) : null };
+    });
+    function rank(x){
+      if(x.pendente) return 3;
+      if(x.min == null) return 2;
+      return x.min > 15 ? 1 : 0;
+    }
+    linhas.sort(function(a, b){
+      var r = rank(b) - rank(a);
+      if(r) return r;
+      var x = a.min == null ? 1e9 : a.min, y = b.min == null ? 1e9 : b.min;
+      return y !== x ? y - x : String(a.l.nome || '').localeCompare(String(b.l.nome || ''));
+    });
+    tb.innerHTML =
+      '<tr><th>Loja</th><th>PDV</th><th title="Horário do último dado recebido do PDV (venda, pedido, auditoria ou caixa). O PDV envia um resumo a cada 5 min e na hora em que vende.">Última sincronização</th><th>Status</th>' +
+      '<th title="Vendas não canceladas criadas hoje no PDV.">Vendas hoje</th><th title="Horário em que a venda mais recente foi criada no PDV.">Última venda (PDV)</th>' +
+      '<th title="Quanto tempo a venda mais recente levou do PDV até chegar aqui. Começou a ser medido agora — vendas antigas aparecem como —.">Atraso da última venda</th></tr>' +
+      linhas.map(function(x){
+        var quando = x.l.ultimaConexao ? fmtDt(x.l.ultimaConexao) : '—';
+        var idade = x.min == null ? 'nunca' : 'há ' + durTxt(x.min);
+        var at = x.atraso == null ? '—' :
+          (x.atraso < 60 ? Math.round(x.atraso) + ' s' : durTxt(x.atraso / 60));
+        var cor = x.atraso == null ? '' :
+          (x.atraso <= 60 ? 'var(--green-500)' : (x.atraso <= 300 ? 'var(--amber-500)' : 'var(--red-400)'));
+        var pdvVivo = x.pdvMin != null && x.pdvMin <= 15;
+        var pdvTxt = x.pdvMin == null ? 'PDV sem contato'
+          : (pdvVivo ? 'PDV ativo há ' + durTxt(x.pdvMin) : 'PDV mudo há ' + durTxt(x.pdvMin));
+        return '<tr>' +
+          '<td><b>' + esc(x.l.nome || x.l.id || '?') + '</b></td>' +
+          '<td>' + esc(x.l.pdv || '—') + '</td>' +
+          '<td style="font-size:11.5px;">' + esc(quando) +
+            '<div style="color:var(--slate-500);font-size:11px;">dados ' + esc(idade) + '</div>' +
+            '<div style="color:' + (pdvVivo ? 'var(--green-500)' : 'var(--slate-500)') +
+              ';font-size:10.5px;">' + esc(pdvTxt) + '</div></td>' +
+          '<td>' + syncPill(x) + '</td>' +
+          '<td>' + fmtInt(x.novas) + '</td>' +
+          '<td style="font-size:11.5px;">' + (x.ultimo ? esc(fmtDt(x.ultimo.p.criadoEm)) : '—') + '</td>' +
+          '<td>' + (x.atraso == null
+            ? '<span style="color:var(--slate-500);">—</span>'
+            : '<b style="color:' + cor + ';">' + esc(at) + '</b>') + '</td>' +
+          '</tr>';
+      }).join('');
+    var perdidas = linhas.filter(function(x){ return x.pendente; });
+    var atrasadas = linhas.filter(function(x){ return !x.pendente && x.pdvMin != null && x.pdvMin > 15 && x.pdvMin <= 45; });
+    var semContato = linhas.filter(function(x){ return !x.pendente && (x.pdvMin == null || x.pdvMin > 45); });
+    var maisNova = null;
+    linhas.forEach(function(x){
+      var t = Date.parse(x.l.ultimaConexao || '');
+      if(isFinite(t) && (!maisNova || t > maisNova)) maisNova = t;
+    });
+    if(resumo){
+      if(perdidas.length){
+        resumo.innerHTML = '<span style="color:var(--red-400);font-weight:600;">' + perdidas.length +
+          ' loja(s) com venda fora do portal</span> — ' +
+          esc(perdidas.map(function(x){ return x.l.nome || x.l.id; }).join(', ')) + '.';
+      } else if(atrasadas.length){
+        resumo.innerHTML = '<span style="color:var(--amber-500);font-weight:600;">' + atrasadas.length +
+          ' loja(s) atrasada(s)</span> — <span style="color:var(--slate-400);">' +
+          esc(atrasadas.map(function(x){ return x.l.nome || x.l.id; }).join(', ')) + '</span>.';
+      } else {
+        resumo.innerHTML = '<span style="color:var(--green-500);font-weight:600;">' +
+          (semContato.length ? 'Nenhuma venda pendente' : 'Tudo sincronizado') + '</span> — última resposta da rede ' +
+          (maisNova ? 'há ' + esc(durTxt((Date.now() - maisNova) / 60000)) : 'sem registro') + '.' +
+          (semContato.length ? ' <span style="color:var(--slate-500);">Sem contato (PDV fechado?): ' +
+            esc(semContato.map(function(x){ return x.l.nome || x.l.id; }).join(', ')) + '.</span>' : '');
+      }
+    }
+  });
+}
+(function(){
+  var b = $('#btn-sync-agora');
+  if(!b) return;
+  b.addEventListener('click', function(){
+    state._syncAt = 0;
+    state._pedAt = 0;
+    b.disabled = true;
+    renderSyncCard();
+    setTimeout(function(){ b.disabled = false; }, 1200);
+  });
+})();
 function kpi(label, val, sub, cls){
   return '<div class="kpi"><div class="k-label">'+esc(label)+'</div><div class="k-val">'+val+'</div>'+
     '<div class="k-sub">'+esc(sub)+'</div><div class="k-delta '+(cls==='ok'?'ok':'alert')+'"></div></div>';
@@ -1935,8 +2108,11 @@ function connPill(l){
     : '<span class="pill pill-slate">Nunca conectou</span>';
 }
 function connPlain(l){
-  if(l.online) return '<span style="color:var(--green-500);font-weight:600;">● Online</span>';
-  return '<span style="color:var(--slate-500);">○ '+(l.ultimaConexao?'Offline':'Nunca conectou')+'</span>';
+  var d = l.ultimaConexao ? conexaoDeltaMin(l.ultimaConexao) : '';
+  var rel = d ? (d === 'agora' ? 'agora' : 'há ' + d) : '';
+  var sub = rel ? ' <span style="color:var(--slate-500);font-size:11px;font-weight:400;">'+esc(rel)+'</span>' : '';
+  if(l.online) return '<span style="color:var(--green-500);font-weight:600;">● Online</span>'+sub;
+  return '<span style="color:var(--slate-500);">○ '+(l.ultimaConexao?'Offline':'Nunca conectou')+'</span>'+sub;
 }
 function periodCutoff(period){
   var now = new Date();
