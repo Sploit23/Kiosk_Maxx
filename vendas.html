@@ -1196,6 +1196,19 @@
   }
   .reopen-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px;}
   .reopen-actions button{padding:11px;border-radius:8px;font-size:12.5px;}
+  /* ---- combo com envio digital: escolha visual da foto ---- */
+  .cd-picker{display:flex;flex-direction:column;gap:16px;margin-bottom:18px;}
+  .cd-sec-title{display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:12.5px;font-weight:700;color:var(--gold-300);margin-bottom:8px;}
+  .cd-sec-title span{font-size:11px;font-weight:400;color:var(--slate-400);}
+  .cd-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:10px;}
+  .cd-card{position:relative;display:block;width:100%;aspect-ratio:4/3;padding:0;border-radius:10px;overflow:hidden;background:var(--navy-800);border:2px solid transparent;cursor:pointer;transition:border-color .12s,transform .12s;}
+  .cd-card:hover{transform:translateY(-1px);}
+  .cd-card img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;}
+  .cd-card.selected{border-color:var(--gold-500);box-shadow:0 0 0 2px rgba(212,162,76,.3);}
+  .cd-card .cd-check{position:absolute;top:6px;right:6px;width:22px;height:22px;border-radius:50%;background:var(--gold-500);color:#1c1220;font-size:13px;font-weight:800;display:none;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(0,0,0,.4);}
+  .cd-card.selected .cd-check{display:flex;}
+  .cd-card .cd-tag{position:absolute;left:0;right:0;bottom:0;font-size:9.5px;line-height:1.25;text-align:center;padding:3px 4px;background:rgba(10,22,38,.86);color:var(--gold-300);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .cd-card.selected .cd-tag{background:var(--gold-500);color:#1c1220;font-weight:700;}
   /* ---- reimpressão: lista de fotos compradas ---- */
   .reprint-list{display:flex;flex-direction:column;gap:8px;max-height:42vh;overflow-y:auto;margin-bottom:12px;padding:2px;}
   .reprint-row{display:flex;align-items:center;gap:10px;padding:8px;border:1px solid var(--navy-line);border-radius:10px;background:rgba(255,255,255,.02);cursor:pointer;}
@@ -6763,43 +6776,86 @@ function abrirEscolhaDigitalCombo(combo, seedsPadrao, onConfirm){
     return;
   }
   const n = Math.max(comboQtdDigital(combo), (seedsPadrao || []).length, 1);
-  const nomeFoto = (f) => f.filename || f.name || f.seed;
-  const selStyle = 'width:100%;padding:10px;border-radius:8px;background:var(--navy-850);color:var(--cream-100);border:1px solid var(--navy-line);font-size:13px;font-family:Arial,sans-serif;outline:none;';
-  let campos = '';
+  const primeiraSeed = fotos[0] ? String(fotos[0].seed) : '';
+  // Foto de referência de cada digital = a foto da impressão (padrão do combo).
+  const referencia = Array.from({ length: n }, (_, i) => {
+    const s = seedsPadrao && seedsPadrao[i] != null ? String(seedsPadrao[i]) : '';
+    return s || primeiraSeed;
+  });
+  const selecao = [];
   for(let i = 0; i < n; i++){
-    const padrao = (seedsPadrao && seedsPadrao[i]) || (fotos[0] && fotos[0].seed) || '';
-    const optsHtml = fotos.map(f => {
-      const label = escHtml(nomeFoto(f)) + (String(f.seed) === String(padrao) ? ' (mesma foto da impressão)' : '');
-      return `<option value="${escHtml(f.seed)}"${String(f.seed) === String(padrao) ? ' selected' : ''}>${label}</option>`;
-    }).join('');
-    campos += `<div style="margin-bottom:12px;">
-      <div style="font-size:12px;color:var(--gold-300);margin-bottom:6px;">${n > 1 ? `Envio digital ${i + 1}` : 'Foto para o envio digital'}</div>
-      <select class="combo-digital-foto" data-digital-idx="${i}" style="${selStyle}">${optsHtml}</select>
-    </div>`;
+    let seed = referencia[i];
+    if(!seed || selecao.includes(seed)){
+      const alt = fotos.find(f => !selecao.includes(String(f.seed)));
+      if(alt) seed = String(alt.seed);
+    }
+    selecao.push(seed);
   }
+  const nomeFoto = (f) => (f && (f.filename || f.name)) || '';
   openModal(`
     <div class="modal-head">
       <div><div class="modal-step-label">Combo com envio digital</div><h3>${escHtml(combo.nome)}</h3></div>
       <button class="modal-close" id="combo-digital-fechar">×</button>
     </div>
-    <p class="modal-sub">Escolha a foto que vai para o envio digital. Deixe a mesma foto da impressão para manter o padrão, ou selecione outra foto da sessão.</p>
-    ${campos}
+    <p class="modal-sub">${n > 1 ? 'Toque nas fotos para escolher qual vai para cada envio digital. Cada digital usa uma foto diferente.' : 'A foto da impressão já vem marcada. Toque em outra foto se quiser usar uma foto diferente no envio digital.'}</p>
+    <div class="cd-picker" id="combo-digital-picker"></div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <button class="btn-secondary" id="combo-digital-cancelar" style="flex:1;">Cancelar</button>
       <button class="btn-primary" id="combo-digital-confirmar" style="flex:1;">Aplicar combo</button>
     </div>
   `);
+  document.getElementById('modal-box').classList.add('wide');
+  const picker = document.getElementById('combo-digital-picker');
+  const renderPicker = () => {
+    let html = '';
+    for(let i = 0; i < n; i++){
+      const escolhida = String(selecao[i]);
+      const mesma = escolhida === referencia[i];
+      const cards = fotos.map(f => {
+        const seed = String(f.seed);
+        const selected = seed === escolhida;
+        const outroIdx = selecao.findIndex((s, idx) => idx !== i && String(s) === seed);
+        let tag = '';
+        if(outroIdx >= 0) tag = 'No envio digital ' + (outroIdx + 1);
+        else if(seed === referencia[i]) tag = 'Foto da impressão';
+        const rotulo = nomeFoto(f);
+        return `<button type="button" class="cd-card${selected ? ' selected' : ''}" data-digital-idx="${i}" data-seed="${escHtml(seed)}" title="${escHtml(rotulo)}" aria-pressed="${selected ? 'true' : 'false'}">
+          <img data-seed="${escHtml(seed)}" alt="${escHtml(rotulo)}">
+          <span class="cd-check">✓</span>
+          ${tag ? `<span class="cd-tag">${escHtml(tag)}</span>` : ''}
+        </button>`;
+      }).join('');
+      html += `<div class="cd-sec">
+        <div class="cd-sec-title">
+          <div>${n > 1 ? `Envio digital ${i + 1} de ${n}` : 'Foto do envio digital'}</div>
+          <span>${mesma ? 'mesma foto da impressão' : 'outra foto da sessão'}</span>
+        </div>
+        <div class="cd-grid">${cards}</div>
+      </div>`;
+    }
+    picker.innerHTML = html;
+    picker.querySelectorAll('.cd-card img').forEach(im => {
+      const f = fotos.find(x => String(x.seed) === im.dataset.seed);
+      if(f) photoInto(im, 'thumb', f);
+    });
+    picker.querySelectorAll('.cd-card').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.digitalIdx);
+        const seed = btn.dataset.seed;
+        const outroIdx = selecao.findIndex((s, j) => j !== idx && String(s) === seed);
+        if(outroIdx >= 0) selecao[outroIdx] = selecao[idx];
+        selecao[idx] = seed;
+        renderPicker();
+      });
+    });
+  };
+  renderPicker();
   const cancelar = () => closeModal();
   document.getElementById('combo-digital-fechar').addEventListener('click', cancelar);
   document.getElementById('combo-digital-cancelar').addEventListener('click', cancelar);
   document.getElementById('combo-digital-confirmar').addEventListener('click', ()=>{
-    const selects = [...document.querySelectorAll('.combo-digital-foto')];
-    const seeds = [];
-    for(const sel of selects){
-      const seed = String(sel.value || '');
-      if(!seed){ toast('⚠ Escolha a foto do envio digital'); return; }
-      seeds.push(seed);
-    }
+    const seeds = selecao.map(s => String(s || ''));
+    if(seeds.some(s => !s)){ toast('⚠ Escolha a foto do envio digital'); return; }
     if(new Set(seeds).size !== seeds.length){
       toast('⚠ Escolha uma foto diferente para cada envio digital');
       return;

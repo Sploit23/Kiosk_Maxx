@@ -154,6 +154,17 @@ test('so libera a escolha de outra foto quando o combo tem digital e a opcao est
   assert.equal(api.comboPermiteEscolherDigital({ ...combo, itens: [combo.itens[0]] }), false);
 });
 
+test('escolha da foto do digital e visual por miniaturas (sem dropdown)', () => {
+  const html = ler('vendas.html');
+  const fonte = extrairFuncao(html, 'abrirEscolhaDigitalCombo');
+  assert.match(fonte, /cd-picker/);
+  assert.match(fonte, /cd-card/);
+  assert.match(fonte, /cd-check/);
+  assert.match(fonte, /photoInto\(im, 'thumb'/);
+  assert.doesNotMatch(fonte, /<select/);
+  assert.match(html, /\.cd-card\s*\{/);
+});
+
 const CATALOGO_TESTE = {
   '10x15': 20,
   '15x20': 30,
